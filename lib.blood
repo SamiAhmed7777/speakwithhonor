@@ -1,0 +1,61 @@
+namespace speakwithhonor
+@derive(Copy, Eq, Show)
+pub enum Error { Invalid, Forbidden, Conflict, Limit, Missing }
+@derive(Eq)
+pub struct Message { pub id: str, pub sender: str, pub sequence: u64, pub body: str }
+pub struct Conversation { members: Vec<str>, messages: Vec<Message> }
+pub fn create(members: [str]) -> Conversation fails { Error } {
+    if members.len() < 2 || members.len() > 64 { fail .Invalid }
+    for i in 0..members.len() {
+        if members[i].is_empty() || members[i].len() > 80 { fail .Invalid }
+        for j in 0..i { if members[i] == members[j] { fail .Conflict } }
+    }
+    Conversation { members: members.to_vec(), messages: Vec.with_capacity(8) }
+}
+// Caller must authenticate the actor before invoking this local model.
+pub fn publish(mut c: Conversation, actor: str, id: str, body: str) -> Message fails { Error } {
+    if !c.members.contains(actor) { fail .Forbidden }
+    if id.is_empty() || id.len() > 80 || body.is_empty() || body.len() > 4096 { fail .Invalid }
+    for m in c.messages {
+        if m.id == id {
+            if m.sender == actor && m.body == body { return m.clone() }
+            fail .Conflict
+        }
+    }
+    if c.messages.len() >= 1024 { fail .Limit }
+    let m = Message { id: id.clone(), sender: actor.clone(), sequence: c.messages.len()+1, body: body.clone() }
+    c.messages.push(m.clone())
+    m
+}
+pub fn after(c: Conversation, actor: str, cursor: u64, limit: u64) -> Vec<Message> fails { Error } {
+    if !c.members.contains(actor) { fail .Forbidden }
+    if cursor > c.messages.len() || limit == 0 || limit > 100 { fail .Invalid }
+    let out: Vec<Message> = Vec.with_capacity(limit)
+    for m in c.messages {
+        if m.sequence > cursor && out.len() < limit { out.push(m.clone()) }
+    }
+    out
+}
+test "conversation receives ordered messages and resumes after cursor" {
+    let c = create(["alice","bob"])?
+    publish(mut c, "alice", "1", "hello")?
+    publish(mut c, "bob", "2", "hi")?
+    let a = after(c, "bob", 0, 1)?
+    assert a.len() == 1 && a[0].body == "hello"
+    let b = after(c, "alice", a[0].sequence, 10)?
+    assert b.len() == 1 && b[0].body == "hi"
+}
+test "outsider cannot read or submit" {
+    let c = create(["alice","bob"])?
+    assert (try publish(mut c, "eve", "1", "bad")).is_err()
+    assert (try after(c, "eve", 0, 10)).is_err()
+    assert after(c, "alice", 0, 10)?.len() == 0
+}
+test "duplicate retry does not add message and altered replay fails" {
+    let c = create(["alice","bob"])?
+    let a = publish(mut c, "alice", "1", "hello")?
+    assert publish(mut c, "alice", "1", "hello")? == a
+    assert (try publish(mut c, "bob", "1", "hello")).is_err()
+    assert (try publish(mut c, "alice", "1", "changed")).is_err()
+    assert after(c, "alice", 0, 10)?.len() == 1
+}
